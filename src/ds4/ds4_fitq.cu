@@ -113,6 +113,7 @@ struct StreamScratch {
     int        dev         = -1;
     int        sm_count    = 36;
     int        cc_major    = 8;
+    bool       single_row  = false;
     int32_t*   xq          = nullptr;  // packed int8 rotated activations
     size_t     xq_words    = 0;
     float*     x_scale     = nullptr;
@@ -277,6 +278,17 @@ StreamScratch* get_scratch(cudaStream_t s) {
     cudaDeviceGetAttribute(&sc->sm_count, cudaDevAttrMultiProcessorCount, dev);
     cudaDeviceGetAttribute(&sc->cc_major, cudaDevAttrComputeCapabilityMajor, dev);
     if (sc->sm_count <= 0) sc->sm_count = 36;
+    const char* opt = std::getenv("MAYA_DS4_FITQ_SINGLE_ROW");
+    if (opt && opt[0] == '1' && opt[1] == '\0') {
+#if !defined(MAYA_USE_HIP)
+        int minor = -1;
+        sc->single_row = sc->cc_major == 7 && sc->sm_count == 80 &&
+                         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                         minor == 0;
+#endif
+        if (!sc->single_row)
+            std::fprintf(stderr, "ds4_fitq: MAYA_DS4_FITQ_SINGLE_ROW requires CUDA sm_70 with 80 SMs, using default kernels\n");
+    }
     g_scr.emplace(key, sc);
     return sc;
 }
@@ -1772,12 +1784,33 @@ __global__ void fitq_fwht_cols_cast_kernel(const float* __restrict__ w, int N, i
     }
 }
 
+// A one-entry pass needs only column zero of the 16x8 result. Lane
+// 4*g+t handles four bytes from each tile for rows g and g+8. Keep the
+// usual scatter layout, where t=0 supplies column zero from c[0], c[2].
+template <typename Decoder>
+__device__ __forceinline__ void single_row_dot(const Decoder& tl, const uint8_t* p, int lane,
+                                               uint32_t b0, uint32_t b1, int32_t* c) {
+    uint32_t a0, a1, a2, a3;
+    tl.decode_pair_2(p, lane, a0, a1, a2, a3);
+    c[0] = d_dp4a_u8s8(a2, b1, d_dp4a_u8s8(a0, b0, c[0]));
+    c[2] = d_dp4a_u8s8(a3, b1, d_dp4a_u8s8(a1, b0, c[2]));
+}
+
+// All lanes participate. Even the full 5120-term dot fits in int32
+// (5120 * 255 * 127), so reducing across four lanes is exact.
+__device__ __forceinline__ void single_row_reduce(int32_t* c) {
+    c[0] += __shfl_xor_sync(0xFFFFFFFFu, c[0], 1);
+    c[0] += __shfl_xor_sync(0xFFFFFFFFu, c[0], 2);
+    c[2] += __shfl_xor_sync(0xFFFFFFFFu, c[2], 1);
+    c[2] += __shfl_xor_sync(0xFFFFFFFFu, c[2], 2);
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 5: MoE Single-Token & Grouped-Verify INT8 IMMA Gate+Up with Fused Clamped SwiGLU!
 //
 // 128 threads (4 warps = 2 strips/warp -> 8 CTAs/SM, reusing b0/b1 across 4 strips: gate0/up0/gate1/up1!)
 // Processes entries in register-tight 8-entry passes (c0 = 0, 8, ...) for full occupancy at T=9..16!
-template <int8_t Code>
+template <int8_t Code, bool SingleRow>
 __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long long* __restrict__ plan_ptr,
                                                           const unsigned long long* __restrict__ grp_ptr,
                                                           const int* __restrict__ grp_start,
@@ -1857,9 +1890,10 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
     const float ug   = (Code == kPlain8) ? 1.0f : lay.unit[0];
     const float uu   = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const float isq  = (lay.rot_out[0] > 1) ? d_inv_sqrt_pow2(lay.rot_out[0]) : 1.0f;
+    const float up_isq = lay.rot_out[1] == lay.rot_out[0] ? isq : d_inv_sqrt_pow2(lay.rot_out[1]);
     const bool g_neg = (lay.rot_out[0] > 1 && tid < n_rem && go_sgn != nullptr)
                            ? (((__ldg(go_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
-    const bool u_neg = (lay.rot_out[0] > 1 && tid < n_rem && uo_sgn != nullptr)
+    const bool u_neg = (lay.rot_out[1] > 1 && tid < n_rem && uo_sgn != nullptr)
                            ? (((__ldg(uo_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
 
     __shared__ int     s_ent[8];
@@ -1887,7 +1921,22 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
         int32_t cg[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
         int32_t cu[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
 
-        if (has_s0 && has_s1) {
+        if (SingleRow && cnt == 1 && has_s0 && has_s1) {
+            const int32_t* row = xq + (size_t) s_tok[0] * (size_t) kw + t4;
+            for (int pk = p_begin; pk < p_end; ++pk) {
+                const uint32_t b0 = (uint32_t) __ldg(row + pk * 8);
+                const uint32_t b1 = (uint32_t) __ldg(row + pk * 8 + 4);
+                const size_t off = (size_t) pk * 2 * tb;
+                single_row_dot(tl, g_sp0 + off, lane, b0, b1, cg[0]);
+                single_row_dot(tl, u_sp0 + off, lane, b0, b1, cu[0]);
+                single_row_dot(tl, g_sp1 + off, lane, b0, b1, cg[1]);
+                single_row_dot(tl, u_sp1 + off, lane, b0, b1, cu[1]);
+            }
+            single_row_reduce(cg[0]);
+            single_row_reduce(cu[0]);
+            single_row_reduce(cg[1]);
+            single_row_reduce(cu[1]);
+        } else if (has_s0 && has_s1) {
             for (int pk = p_begin; pk < p_end; ++pk) {
                 const int tc0 = pk << 1;
                 const int k0w = tc0 << 2;
@@ -2032,7 +2081,11 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
                 g_val = ((float) (ag - 128 * xm) - cg8 * (float) xm) * (ug * xs * g_sr);
                 u_val = ((float) (au - 128 * xm) - cu8 * (float) xm) * (uu * xs * u_sr);
             }
-            if (lay.rot_out[0] > 1) {
+            // Keep the paired butterflies and shared barriers for equal widths.
+            if (lay.rot_out[0] != lay.rot_out[1]) {
+                g_val = d_fwht128_reg(tid, g_val, s_fg, lay.rot_out[0]) * isq;
+                u_val = d_fwht128_reg(tid, u_val, s_fu, lay.rot_out[1]) * up_isq;
+            } else if (lay.rot_out[0] > 1) {
                 const int blk = lay.rot_out[0];
                 #pragma unroll
                 for (int h = 1; h <= 16; h <<= 1) {
@@ -2059,9 +2112,9 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
                     }
                 }
                 g_val *= isq; u_val *= isq;
-                if (g_neg) g_val = -g_val;
-                if (u_neg) u_val = -u_val;
             }
+            if (g_neg) g_val = -g_val;
+            if (u_neg) u_val = -u_val;
             if (tid < n_rem) {
                 if (limit > 0.0f) {
                     if (g_val > limit) g_val = limit;
@@ -2071,7 +2124,7 @@ __global__ __launch_bounds__(128) void fitq_moe_gu_kernel(const unsigned long lo
                 const float act = (g_val / (1.0f + expf(-g_val))) * u_val;
                 h[(size_t) s_ent[i] * (size_t) FF + (size_t) (r0 + tid)] = act;
             }
-            if (lay.rot_out[0] >= 64 && i + 1 < cnt) __syncthreads();
+            if ((lay.rot_out[0] >= 64 || lay.rot_out[1] >= 64) && i + 1 < cnt) __syncthreads();
         }
         if (c0 + 8 < total_cnt) __syncthreads();
     }
@@ -2160,7 +2213,7 @@ __global__ void fitq_add_cpu_kernel(const float* __restrict__ cpu_part, size_t c
 // Kernel 6: MoE Down (single-token or grouped verify)
 // 128 threads (4 warps = 2 strips/warp -> 8 CTAs/SM, hoisted has_s0 && has_s1 + hoisted s_row/signs!)
 // FusedAcc=false: writes part[entry][D]. FusedAcc=true: weighted atomicAdd directly into L2-hot out[tok][out_stride].
-template <int8_t Code, bool FusedAcc>
+template <int8_t Code, bool FusedAcc, bool SingleRow>
 __global__ __launch_bounds__(128) void fitq_moe_down_kernel(const unsigned long long* __restrict__ plan_ptr,
                                                             const float* __restrict__ plan_w,
                                                             const unsigned long long* __restrict__ grp_ptr,
@@ -2247,7 +2300,18 @@ __global__ __launch_bounds__(128) void fitq_moe_down_kernel(const unsigned long 
         const int32_t* hq_lane = (g < cnt) ? (hq + (size_t) s_ent[g] * (size_t) kw + t4) : nullptr;
         int32_t c_acc[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
 
-        if (has_s0 && has_s1) {
+        if (SingleRow && cnt == 1 && has_s0 && has_s1) {
+            const int32_t* row = hq + (size_t) s_ent[0] * (size_t) kw + t4;
+            for (int pk = 0; pk < pairs_k; ++pk) {
+                const uint32_t b0 = (uint32_t) __ldg(row + pk * 8);
+                const uint32_t b1 = (uint32_t) __ldg(row + pk * 8 + 4);
+                const size_t off = (size_t) pk * 2 * tb;
+                single_row_dot(tl, sp0 + off, lane, b0, b1, c_acc[0]);
+                single_row_dot(tl, sp1 + off, lane, b0, b1, c_acc[1]);
+            }
+            single_row_reduce(c_acc[0]);
+            single_row_reduce(c_acc[1]);
+        } else if (has_s0 && has_s1) {
             for (int pk = 0; pk < pairs_k; ++pk) {
                 const int tc0 = pk << 1;
                 const int k0w = tc0 << 2;
@@ -2547,9 +2611,10 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
     const float ug   = (Code == kPlain8) ? 1.0f : lay.unit[0];
     const float uu   = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const float isq  = (lay.rot_out[0] > 1) ? d_inv_sqrt_pow2(lay.rot_out[0]) : 1.0f;
+    const float up_isq = lay.rot_out[1] == lay.rot_out[0] ? isq : d_inv_sqrt_pow2(lay.rot_out[1]);
     const bool g_neg = (lay.rot_out[0] > 1 && tid < n_rem && go_sgn != nullptr)
                            ? (((__ldg(go_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
-    const bool u_neg = (lay.rot_out[0] > 1 && tid < n_rem && uo_sgn != nullptr)
+    const bool u_neg = (lay.rot_out[1] > 1 && tid < n_rem && uo_sgn != nullptr)
                            ? (((__ldg(uo_sgn + ((r0 + tid) >> 5)) >> ((r0 + tid) & 31)) & 1u) != 0u) : false;
 
     fitq_pdl_trigger();
@@ -2563,7 +2628,11 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
             g_val = ((float) (sg_acc[lt][tid] - 128 * xm) - cg8 * (float) xm) * (ug * xs * g_sr);
             u_val = ((float) (su_acc[lt][tid] - 128 * xm) - cu8 * (float) xm) * (uu * xs * u_sr);
         }
-        if (lay.rot_out[0] > 1) {
+        // Keep the paired butterflies and shared barriers for equal widths.
+        if (lay.rot_out[0] != lay.rot_out[1]) {
+            g_val = d_fwht128_reg(tid, g_val, s_fg, lay.rot_out[0]) * isq;
+            u_val = d_fwht128_reg(tid, u_val, s_fu, lay.rot_out[1]) * up_isq;
+        } else if (lay.rot_out[0] > 1) {
             const int blk = lay.rot_out[0];
             #pragma unroll
             for (int h = 1; h <= 16; h <<= 1) {
@@ -2590,9 +2659,9 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
                 }
             }
             g_val *= isq; u_val *= isq;
-            if (g_neg) g_val = -g_val;
-            if (u_neg) u_val = -u_val;
         }
+        if (g_neg) g_val = -g_val;
+        if (u_neg) u_val = -u_val;
 
         if (tid < n_rem) {
             if (limit > 0.0f) {
@@ -2603,7 +2672,7 @@ __global__ __launch_bounds__(128) void fitq_set_gu_kernel(const uint8_t* __restr
             const float act = (g_val / (1.0f + expf(-g_val))) * u_val;
             h16[(size_t) lr * (size_t) ldh + (size_t) (r0 + tid)] = __half_as_ushort(__float2half(act));
         }
-        if (lay.rot_out[0] >= 64 && lt + 1 < tn) __syncthreads();
+        if ((lay.rot_out[0] >= 64 || lay.rot_out[1] >= 64) && lt + 1 < tn) __syncthreads();
     }
 }
 
@@ -2741,6 +2810,8 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
     const float uu  = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const int blk   = lay.rot_out[0];
     const float isq = (blk > 1) ? d_inv_sqrt_pow2(blk) : 1.0f;
+    const int up_blk = lay.rot_out[1];
+    const float up_isq = up_blk == blk ? isq : d_inv_sqrt_pow2(up_blk);
 
     float g_sr[4], u_sr[4];
     bool g_neg[4], u_neg[4];
@@ -2751,7 +2822,7 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
         u_sr[j]  = (col < n_rem) ? d_fp16_to_f32(__ldg(us_row + r0 + col)) : 0.0f;
         g_neg[j] = (blk > 1 && col < n_rem && go_sgn != nullptr)
                        ? (((__ldg(go_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
-        u_neg[j] = (blk > 1 && col < n_rem && uo_sgn != nullptr)
+        u_neg[j] = (up_blk > 1 && col < n_rem && uo_sgn != nullptr)
                        ? (((__ldg(uo_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
     }
 
@@ -2839,10 +2910,10 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
                 const int col = lane + j * 32;
                 uv[j] = (col < n_rem) ? (((float) (sm.sacc[lt][col] - 128 * xm) - cu8 * xmf) * (su_base * u_sr[j])) : 0.0f;
             }
-            if (blk > 1) {
+            if (up_blk > 1) {
                 #pragma unroll
                 for (int h = 1; h <= 16; h <<= 1) {
-                    if (h < blk) {
+                    if (h < up_blk) {
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const float ou = __shfl_xor_sync(0xFFFFFFFFu, uv[j], h);
@@ -2850,14 +2921,14 @@ __global__ __launch_bounds__(256) void fitq_set_gu_bn32_kernel(const uint8_t* __
                         }
                     }
                 }
-                if (blk >= 64) {
+                if (up_blk >= 64) {
                     float b0f = uv[0] + uv[1], b1f = uv[0] - uv[1], b2f = uv[2] + uv[3], b3f = uv[2] - uv[3];
-                    if (blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
+                    if (up_blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
                     else { uv[0] = b0f; uv[1] = b1f; uv[2] = b2f; uv[3] = b3f; }
                 }
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    uv[j] *= isq;
+                    uv[j] *= up_isq;
                     if (u_neg[j]) uv[j] = -uv[j];
                 }
             }
@@ -3047,6 +3118,8 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
     const float uu  = (Code == kPlain8) ? 1.0f : lay.unit[1];
     const int blk   = lay.rot_out[0];
     const float isq = (blk > 1) ? d_inv_sqrt_pow2(blk) : 1.0f;
+    const int up_blk = lay.rot_out[1];
+    const float up_isq = up_blk == blk ? isq : d_inv_sqrt_pow2(up_blk);
 
     float g_sr[4], u_sr[4];
     bool g_neg[4], u_neg[4];
@@ -3057,7 +3130,7 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
         u_sr[j]  = (col < n_rem) ? d_fp16_to_f32(__ldg(us_row + r0 + col)) : 0.0f;
         g_neg[j] = (blk > 1 && col < n_rem && go_sgn != nullptr)
                        ? (((__ldg(go_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
-        u_neg[j] = (blk > 1 && col < n_rem && uo_sgn != nullptr)
+        u_neg[j] = (up_blk > 1 && col < n_rem && uo_sgn != nullptr)
                        ? (((__ldg(uo_sgn + ((r0 + col) >> 5)) >> ((r0 + col) & 31)) & 1u) != 0u) : false;
     }
 
@@ -3154,10 +3227,10 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
                     const int col = lane + j * 32;
                     uv[j] = (col < n_rem) ? (((float) (sm.sacc[lt][col] - 128 * xm) - cu8 * xmf) * (su_base * u_sr[j])) : 0.0f;
                 }
-                if (blk > 1) {
+                if (up_blk > 1) {
                     #pragma unroll
                     for (int h = 1; h <= 16; h <<= 1) {
-                        if (h < blk) {
+                        if (h < up_blk) {
                             #pragma unroll
                             for (int j = 0; j < 4; ++j) {
                                 const float ou = __shfl_xor_sync(0xFFFFFFFFu, uv[j], h);
@@ -3165,14 +3238,14 @@ __global__ __launch_bounds__(256, 2) void fitq_set_gu_bn64_kernel(const uint8_t*
                             }
                         }
                     }
-                    if (blk >= 64) {
+                    if (up_blk >= 64) {
                         float b0f = uv[0] + uv[1], b1f = uv[0] - uv[1], b2f = uv[2] + uv[3], b3f = uv[2] - uv[3];
-                        if (blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
+                        if (up_blk >= 128) { uv[0] = b0f + b2f; uv[1] = b1f + b3f; uv[2] = b0f - b2f; uv[3] = b1f - b3f; }
                         else { uv[0] = b0f; uv[1] = b1f; uv[2] = b2f; uv[3] = b3f; }
                     }
                     #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        uv[j] *= isq;
+                        uv[j] *= up_isq;
                         if (u_neg[j]) uv[j] = -uv[j];
                     }
                 }
@@ -4030,8 +4103,12 @@ void launch_reconstruct_inner(const FitqMatDesc& d, float* w_f32, cudaStream_t s
     check_launch("fitq_reconstruct_inner_kernel");
 }
 
+inline bool single_row_shape(int D, int FF, int k_exp) {
+    return D == 5120 && (FF == 512 || FF == 640) && k_exp == 6;
+}
+
 template <int8_t Code>
-void launch_moe_gu_code(int cc_major, const unsigned long long* plan_ptr, const unsigned long long* grp_ptr,
+void launch_moe_gu_code(const StreamScratch& sc, const unsigned long long* plan_ptr, const unsigned long long* grp_ptr,
                         const int* grp_start, const int* grp_ent, const int* n_groups,
                         const FitqExpertLayout& lay, int D, int FF, float limit,
                         const int32_t* xq, const float* xs, const int32_t* xm,
@@ -4039,28 +4116,32 @@ void launch_moe_gu_code(int cc_major, const unsigned long long* plan_ptr, const 
                         int ks, int32_t* acc_i32, uint32_t* done_cnt, cudaStream_t s) {
     (void) max_t;
     const dim3 grid((unsigned) ((FF + 127) / 128), (unsigned) max_groups, (unsigned) ks);
-    fitq_pdl_launch(cc_major, fitq_moe_gu_kernel<Code>, grid, dim3(128), 0, s,
+    auto kernel = fitq_moe_gu_kernel<Code, false>;
+    if constexpr (Code >= kT2p5 && Code <= kT3p5) {
+        if (sc.single_row && single_row_shape(D, FF, k_exp) && lay.code[1] == Code)
+            kernel = fitq_moe_gu_kernel<Code, true>;
+    }
+    fitq_pdl_launch(sc.cc_major, kernel, grid, dim3(128), 0, s,
                     plan_ptr, grp_ptr, grp_start, grp_ent, n_groups, lay, D, FF, limit, xq, xs, xm, k_exp, h,
                     ks, acc_i32, done_cnt);
     check_launch("fitq_moe_gu_kernel");
 }
 
 template <int8_t Code>
-void launch_moe_down_code(int cc_major, bool fused, const unsigned long long* plan_ptr, const float* plan_w,
+void launch_moe_down_code(const StreamScratch& sc, bool fused, const unsigned long long* plan_ptr, const float* plan_w,
                           const unsigned long long* grp_ptr, const int* grp_start, const int* grp_ent,
                           const int* n_groups, const FitqExpertLayout& lay, int D, int FF,
                           const int32_t* hq, const float* hs, const int32_t* hm,
                           int k_exp, int max_groups, float* part_or_out, size_t out_stride, cudaStream_t s) {
     const dim3 grid((unsigned) ((D + 127) / 128), (unsigned) max_groups, 1);
-    if (fused) {
-        fitq_pdl_launch(cc_major, fitq_moe_down_kernel<Code, true>, grid, dim3(128), 0, s,
-                        plan_ptr, plan_w, grp_ptr, grp_start, grp_ent, n_groups, lay, D, FF, hq, hs, hm, k_exp,
-                        part_or_out, out_stride);
-    } else {
-        fitq_pdl_launch(cc_major, fitq_moe_down_kernel<Code, false>, grid, dim3(128), 0, s,
-                        plan_ptr, plan_w, grp_ptr, grp_start, grp_ent, n_groups, lay, D, FF, hq, hs, hm, k_exp,
-                        part_or_out, out_stride);
+    auto kernel = fused ? fitq_moe_down_kernel<Code, true, false> : fitq_moe_down_kernel<Code, false, false>;
+    if constexpr (Code >= kT3 && Code <= kT4) {
+        if (sc.single_row && single_row_shape(D, FF, k_exp))
+            kernel = fused ? fitq_moe_down_kernel<Code, true, true> : fitq_moe_down_kernel<Code, false, true>;
     }
+    fitq_pdl_launch(sc.cc_major, kernel, grid, dim3(128), 0, s,
+                    plan_ptr, plan_w, grp_ptr, grp_start, grp_ent, n_groups, lay, D, FF, hq, hs, hm, k_exp,
+                    part_or_out, out_stride);
     check_launch("fitq_moe_down_kernel");
 }
 
@@ -4428,7 +4509,7 @@ void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {
                  : 1;
     ks = std::min(ks, std::max(1, (a.n_embd / 32) / 8));
     if (ks > 1 && !sc->ensure_splitk((size_t) (2 * total_slots), 8u, (size_t) ks, s)) ks = 1;
-    DISPATCH_FITQ_CODE(a.lay.code[0], launch_moe_gu_code, sc->cc_major, a.plan_ptr,
+    DISPATCH_FITQ_CODE(a.lay.code[0], launch_moe_gu_code, *sc, a.plan_ptr,
                        (const unsigned long long*) nullptr, (const int*) nullptr, (const int*) nullptr,
                        (const int*) nullptr, a.lay, a.n_embd, a.n_ff, a.limit, sc->xq, sc->x_scale, sc->x_sum,
                        a.k, a.k, 1, h, ks, sc->acc_i32, sc->done_cnt, s);
@@ -4448,7 +4529,7 @@ void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out,
         fitq_pdl_launch(sc->cc_major, fitq_seed_out_kernel, dim3(bx, 1u, 1u), dim3(256), 0, s,
                         sh_out, a.cpu_part, embd, a.cpu_flag, out, embd, 1, a.n_embd);
         check_launch("fitq_seed_out_kernel(moe_down)");
-        DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, sc->cc_major, true, a.plan_ptr, a.plan_w,
+        DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, *sc, true, a.plan_ptr, a.plan_w,
                            (const unsigned long long*) nullptr, (const int*) nullptr, (const int*) nullptr,
                            (const int*) nullptr, a.lay, a.n_embd, a.n_ff, sc->xq, sc->x_scale, sc->x_sum,
                            a.k, a.k, out, embd, s);
@@ -4456,7 +4537,7 @@ void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out,
     }
     const size_t part_floats = (size_t) a.k * embd;
     if (!sc->ensure_moe_part(part_floats)) return;
-    DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, sc->cc_major, false, a.plan_ptr, a.plan_w,
+    DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, *sc, false, a.plan_ptr, a.plan_w,
                        (const unsigned long long*) nullptr, (const int*) nullptr, (const int*) nullptr,
                        (const int*) nullptr, a.lay, a.n_embd, a.n_ff, sc->xq, sc->x_scale, sc->x_sum,
                        a.k, a.k, sc->moe_part, embd, s);
@@ -4498,7 +4579,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
         ks = std::min(ks, std::max(1, (a.n_embd / 32) / 8));
         const int n_passes = (a.T + 7) / 8;
         if (ks > 1 && !sc->ensure_splitk((size_t) (2 * n_passes * alloc_slots), 8u, (size_t) ks, s)) ks = 1;
-        DISPATCH_FITQ_CODE(a.lay.code[0], launch_moe_gu_code, sc->cc_major, a.plan_ptr, a.grp_ptr, a.grp_start,
+        DISPATCH_FITQ_CODE(a.lay.code[0], launch_moe_gu_code, *sc, a.plan_ptr, a.grp_ptr, a.grp_start,
                            a.grp_ent, a.n_groups, a.lay, a.n_embd, a.n_ff, a.limit, sc->xq, sc->x_scale, sc->x_sum,
                            a.k, mg, a.T, a.h, ks, sc->acc_i32, sc->done_cnt, s);
 
@@ -4513,7 +4594,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
                             a.sh_out, defer_cpu ? nullptr : a.cpu_part, cpu_s, defer_cpu ? nullptr : a.cpu_flag,
                             a.out, out_s, a.T, a.n_embd);
             check_launch("fitq_seed_out_kernel(win)");
-            DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, sc->cc_major, true, a.plan_ptr, a.plan_w,
+            DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, *sc, true, a.plan_ptr, a.plan_w,
                                a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups, a.lay, a.n_embd, a.n_ff,
                                sc->xq, sc->x_scale, sc->x_sum, a.k, mg, a.out, out_s, s);
             if (defer_cpu) {
@@ -4527,7 +4608,7 @@ bool win_experts(const WinArgs& a, cudaStream_t s) {
             }
             return true;
         }
-        DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, sc->cc_major, false, a.plan_ptr, a.plan_w,
+        DISPATCH_FITQ_CODE(a.lay.code[2], launch_moe_down_code, *sc, false, a.plan_ptr, a.plan_w,
                            a.grp_ptr, a.grp_start, a.grp_ent, a.n_groups, a.lay, a.n_embd, a.n_ff,
                            sc->xq, sc->x_scale, sc->x_sum, a.k, mg, a.part, (size_t) a.n_embd, s);
     }

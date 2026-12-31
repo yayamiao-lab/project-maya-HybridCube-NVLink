@@ -1,3 +1,33 @@
+# Project Maya · Hybrid Cube NVLink for V100
+
+[中文 · 为混合立方体 NVLink 优化](README.zh-CN.md) · [Build, measurements & limitations](docs/mixed-nvlink.md) · [V100 Inference Lab](https://github.com/yayamiao-lab/V100-Inference-Lab)
+
+**This is a community fork of [mw00/project-maya](https://github.com/mw00/project-maya)** based on [v1.2.48 at 580ba5b](https://github.com/mw00/project-maya/commit/580ba5b5aeb9c1d21c952ab5e4ce896f2374d0a8). The default branch includes the DS4 changes below. Build from this checkout to run them. The upstream installers and release binaries described further down are maintained separately.
+
+| Included on `main` | Behavior |
+| --- | --- |
+| FITQ descriptor ownership, shared TP validation and early slot restore | Preserve parallel uploads, honor the packed index, and use the correct restore source. |
+| FITQ gate and up rotations | Use the per-role output widths. On a V100 the same GPU regression went from 290 failed checks to zero per fusion setting. |
+| AVX2 strip decoding | Reuse decoded tiles on supported CPUs. The integer results matched the scalar reference. |
+| Volta expert dots and all-selected index rows | Both are opt-in. See [settings, limits and test results](docs/mixed-nvlink.md). |
+
+**Check FITQ metadata first.** An affected 1214 pack can load successfully and still generate wrong answers. This fork includes a [revision-specific repair tool](tools/ds4/repair_fitq_1214.py) that verifies the complete weight file and writes a separate index. Consult the [repair procedure](docs/mixed-nvlink.md#fitq-1214) before using that pack. Do not apply its constants to other models.
+
+```sh
+git clone https://github.com/yayamiao-lab/project-maya-HybridCube-NVLink.git
+cd project-maya-HybridCube-NVLink
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=ON
+cmake --build build --target maya-ds4 ds4_fitq_test ds4_fitq_gpu_test ds4_topk_policy_test ds4_slot_check_test -j 8
+```
+
+On four V100s, warm Maya-S decode with speculation off measured **36.27 → 40.90 → 40.11 tokens/s** in disabled, enabled and disabled runs of the short-context index option. The controls moved and the answers varied. We leave the option off by default. Compare the [three runs](docs/mixed-nvlink.md) before choosing a setting.
+
+Upstream [licenses](LICENSES.md) apply. Model weights are separate downloads.
+
+---
+
+## Upstream project
+
 <p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>
@@ -5,7 +35,7 @@
 <h1 align="center">Project Maya</h1>
 
 <p align="center"><b>Run large language models on your own hardware.</b><br>
-Chat in your browser or connect your tools through the OpenAI and Anthropic APIs.<br>
+Chat in your browser or connect your tools through the OpenAI and Messages APIs.<br>
 <a href="https://mayaengine.dev/">mayaengine.dev</a></p>
 
 <p align="center">
@@ -35,7 +65,7 @@ Maya runs inference locally. Depending on the model, it can use GPU memory, syst
 
 - **Speed:** Users measured GLM-5.3-Flash at 81 tokens/s on one RTX PRO 6000 and 148.6 tokens/s on two RTX 5090s plus a 48 GB RTX 4090 with DFlash2. [See the setups](#how-fast-is-it).
 - **Close to the original:** Maya's own quants of GLM-5.3-Flash keep 97.7-99.2% of the FP8 model's zero-shot accuracy; DeepSeek V4.1 (1017) · Maya-S picks the same next token as the original 92.6% of the time, MiniMax M3.1 · Maya-S 87.6% (the average over its categories).
-- **APIs and tools:** OpenAI- and Anthropic-compatible APIs with tool calls, ready for coding agents.
+- **APIs and tools:** OpenAI-compatible endpoints and the Messages API with tool calls, ready for coding agents.
 - **Concurrent requests:** Supported setups can serve up to 8 requests at once. [Check the options](docs/FLAGS.md).
 - **Built-in UI:** Browser chat, live Monitor, thinking levels, a Models page, Turbo button, and one-command setup (features vary by model and backend).
 
@@ -556,7 +586,7 @@ MTP drafting rows compare v1.2.6 with the updated Q8_0 `--mtp` drafter (draft wi
 - **Browser UI:** chat, live **Monitor**, **Settings** (context, port, thinking level/budget, savings prices), and a **Models** page to download, load, configure, or delete models.
 - **Turbo and Loop guard:** one-click **Turbo** trades some quality for fastest settings (restored when turned off); loop guard is on by default where supported.
 - **Saved:** sidebar tracks estimated API savings in `token-savings.json` (editable in **Settings › Savings**).
-- **APIs and agents:** OpenAI (`/v1`), Anthropic (`/v1/messages`, e.g. `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`), Responses (`/v1/responses`, [docs/RESPONSES.md](docs/RESPONSES.md)), and Model API (`/api/tags`, `/api/chat`, `/api/pull`, etc.). Supports streaming tool calls, `"return_progress": true`, and `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address)).
+- **APIs and agents:** OpenAI (`/v1`), Messages API (`/v1/messages`), Responses (`/v1/responses`, [docs/RESPONSES.md](docs/RESPONSES.md)), and Model API (`/api/tags`, `/api/chat`, `/api/pull`, etc.). Supports streaming tool calls, `"return_progress": true`, and `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address)).
 - **Pictures, files, and MCP:** attach images, videos (on supported models), PDFs, and office/text docs in chat or API; optional `poppler-utils` improves PDF parsing. GLM-5.3 is text only; Intel Arc preview supports pictures on DeepSeek 1214 (GLM, Hy4, Qwen4, and Inkling 2 Mini on Arc are text only). Configure MCP servers via `"mcp_servers"` ([serve/mcp.py](serve/mcp.py)).
 - **Remote and Docker:** always set an API key when binding beyond localhost ([docs/SETUP.md](docs/SETUP.md)). No official Docker image; build recipe in [docs/DOCKER.md](docs/DOCKER.md).
 - **Tuning and options:** `./maya.sh --calibrate` tunes to your PC (time varies by model and storage). <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>Per-model options (including DeepSeek Engram read-ahead, kept conversations, and expert loading): [docs/MODELS.md](docs/MODELS.md) · all settings: [docs/SETTINGS.md](docs/SETTINGS.md).

@@ -1,3 +1,33 @@
+# Project Maya · 为混合立方体 NVLink 优化
+
+[English](README.md) · [构建、实测与复现](docs/mixed-nvlink.md) · [V100 推理实验室](https://github.com/yayamiao-lab/V100-Inference-Lab)
+
+这是 [mw00/project-maya](https://github.com/mw00/project-maya) 的社区 fork，基于 [v1.2.48 的 580ba5b](https://github.com/mw00/project-maya/commit/580ba5b5aeb9c1d21c952ab5e4ce896f2374d0a8)。优化代码已放在默认分支 `main`，直接克隆后从源码构建。下方保留的原项目介绍中，安装器与预编译包由上游独立发布。
+
+| 改动 | 行为与验收 |
+| --- | --- |
+| FITQ 描述符所有权、共享专家 TP 校验、提前归还槽位 | 保留并行上传，识别专用索引，按打包格式取回专家 |
+| gate 与 up 分别逆旋转 | V100 同一批回归用例，两种融合开关下各有 290 项失败，修复后均为零 |
+| AVX2 解码 | 同一块矩阵在多个 token 间复用，整数结果与标量对照一致 |
+| Volta 单行专家、短上下文全选 | 两项都默认关闭，见[开关、边界和实测](docs/mixed-nvlink.md) |
+
+**先检查 FITQ 元数据。** 特定 1214 修订可能正常加载却给出错误答案。随仓提供的[修复工具](tools/ds4/repair_fitq_1214.py)会校验完整权重并另建索引。请先读[适用范围](docs/mixed-nvlink.md#fitq-1214)，不要把这一修订的宽度套到其他模型。
+
+```sh
+git clone https://github.com/yayamiao-lab/project-maya-HybridCube-NVLink.git
+cd project-maya-HybridCube-NVLink
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=ON
+cmake --build build --target maya-ds4 ds4_fitq_test ds4_fitq_gpu_test ds4_topk_policy_test ds4_slot_check_test -j 8
+```
+
+四卡 Maya-S 关闭投机后，短序列优化按关闭、开启、再关闭的顺序，热轮测得 **36.27 → 40.90 → 40.11 tok/s**。两轮对照也有变化，回答存在差异，暂不默认启用。原始测量口径见[三轮对照](docs/mixed-nvlink.md)。
+
+保留[上游许可证](LICENSES.md)。模型权重需另行获取。
+
+---
+
+## 上游项目介绍
+
 <p align="center"><a href="README.md">English</a> | <a href="README.ja.md">日本語</a> | 简体中文 | <a href="README.pt-BR.md">Português</a></p>
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>
@@ -5,7 +35,7 @@
 <h1 align="center">Project Maya</h1>
 
 <p align="center"><b>在你自己的硬件上运行大语言模型。</b><br>
-在浏览器中直接对话，或通过 OpenAI 与 Anthropic API 接入你的工具。<br>
+在浏览器中直接对话，或通过 OpenAI 与 Messages API 接入你的工具。<br>
 <a href="https://mayaengine.dev/">mayaengine.dev</a></p>
 
 <p align="center">
@@ -34,7 +64,7 @@ Maya 在本地运行推理。视模型而定，它可以使用显存、系统内
 
 - **速度：** 用户实测 GLM-5.3-Flash 在单块 RTX PRO 6000 上达到 81 tokens/s，在两块 RTX 5090 加一块 48 GB RTX 4090 (配合 DFlash2) 上达到 148.6 tokens/s。[查看各配置实测](#有多快)。
 - **接近原版：** Maya 自己的 GLM-5.3-Flash 量化版本保留了 FP8 模型零样本准确率的 97.7-99.2%；DeepSeek V4.1 (1017) · Maya-S 与原版选择相同下一个 token 的概率为 92.6%，MiniMax M3.1 · Maya-S 为 87.6% (各类别平均值)。
-- **API 与工具：** 兼容 OpenAI 和 Anthropic 的 API，支持工具调用，可直接用于编程智能体。
+- **API 与工具：** 兼容 OpenAI 和 Messages 的 API，支持工具调用，可直接用于编程智能体。
 - **并发请求：** 受支持的配置最多可同时处理 8 个请求。[查看选项](docs/FLAGS.md)。
 - **内置界面：** 浏览器聊天、实时 Monitor、思考级别、Models 页面、Turbo 按钮以及一条命令完成的安装 (具体功能因模型与后端而异)。
 
@@ -484,7 +514,7 @@ MTP 草稿行对比了 v1.2.6 更新后的 Q8_0 `--mtp` 草稿模型 (草稿窗�
 - **浏览器界面：** 聊天、实时 **Monitor**、**Settings** (上下文、端口、思考级别/预算、节省价格)，以及用于下载、加载、配置或删除模型的 **Models** 页面。
 - **Turbo 与循环防护：** 一键 **Turbo** 以部分质量换取最快设置 (关闭后恢复)；循环防护在受支持的模型上默认开启。
 - **已节省：** 侧边栏会在 `token-savings.json` 中记录估算的 API 费用节省 (可在 **Settings › Savings** 中编辑)。
-- **API 与智能体：** OpenAI (`/v1`)、Anthropic (`/v1/messages`，例如 `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`)、Responses (`/v1/responses`，[docs/RESPONSES.md](docs/RESPONSES.md)) 和 Model API (`/api/tags`、`/api/chat`、`/api/pull` 等)。支持流式工具调用、`"return_progress": true` 和 `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address))。
+- **API 与智能体：** OpenAI (`/v1`)、Messages API (`/v1/messages`)、Responses (`/v1/responses`，[docs/RESPONSES.md](docs/RESPONSES.md)) 和 Model API (`/api/tags`、`/api/chat`、`/api/pull` 等)。支持流式工具调用、`"return_progress": true` 和 `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address))。
 - **图片、文件与 MCP：** 在聊天或 API 中附加图片、视频 (在受支持的模型上)、PDF 以及办公/文本文档；可选安装 `poppler-utils` 可改善 PDF 解析。GLM-5.3 仅支持文本；Intel Arc 预览在 DeepSeek 1214 上支持图片 (Arc 上的 GLM、Hy4、Qwen4 和 Inkling 2 Mini 仅支持文本)。通过 `"mcp_servers"` 配置 MCP 服务器 ([serve/mcp.py](serve/mcp.py))。
 - **远程与 Docker：** 监听范围超出 localhost 时务必设置 API 密钥 ([docs/SETUP.md](docs/SETUP.md))。暂无官方 Docker 镜像；构建方法见 [docs/DOCKER.md](docs/DOCKER.md)。
 - **调优与选项：** `./maya.sh --calibrate` 会针对你的电脑进行调优 (耗时视模型与存储而定)。<a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>各模型选项 (包括 DeepSeek Engram 预读、会话保留与专家加载)：[docs/MODELS.md](docs/MODELS.md) · 全部设置：[docs/SETTINGS.md](docs/SETTINGS.md)。

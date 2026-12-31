@@ -186,6 +186,27 @@ static void test_strip_dot_bit_exact(std::mt19937& rng) {
     }
 }
 
+// Probe each column separately so a misplaced byte cannot cancel another
+// one. Include the last shared tile batch and the first larger batch.
+static void test_strip_columns() {
+    std::mt19937 rng(137);
+    for (int8_t code : {fq::kT2p5, fq::kT3, fq::kT3p5, fq::kT4}) {
+        std::vector<uint8_t> strip;
+        fill_random_streams(code, 16, 16, strip, rng);
+        int8_t aq[17 * 16] = {};
+        int32_t sum[17], got[17 * 16], ref[17 * 16];
+        for (int t = 0; t < 17; ++t) {
+            sum[t] = t % 2 ? -127 : 127;
+            aq[t * 16 + t % 16] = (int8_t) sum[t];
+        }
+        ref_strip_dot(code, strip.data(), 16, aq, 17, ref);
+        for (int nt : {1, 16, 17}) {
+            fq::cpu_strip_dot(code, strip.data(), 16, aq, sum, nt, got);
+            CHECK(std::equal(ref, ref + nt * 16, got), "column mismatch code=%s nt=%d", fq::code_name(code), nt);
+        }
+    }
+}
+
 static void test_mat_accuracy_and_tp4(std::mt19937& rng) {
     std::printf("[Test 3 & 4] cpu_mat_a8 vs canonical FP32, expert_mats==expert_blob, and exact TP4 sharding...\n");
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -423,6 +444,45 @@ static void test_code_refusal() {
               err.find("centre256") != std::string::npos, "t2 with t6's centre refused: '%s'", err.c_str());
 }
 
+static void test_shared_expert_split() {
+    struct Pack {
+        struct Tensor { std::vector<int64_t> shape; };
+        fq::FitqPackIndex fitq_idx;
+        std::unordered_map<std::string, Tensor> exact;
+        const Tensor* get(const std::string& name) const {
+            auto it = exact.find(name);
+            return it == exact.end() ? nullptr : &it->second;
+        }
+    } pack;
+    const std::string p = "layers.0.ffn.shared_experts.";
+    auto fits = [&] { return fq::shared_expert_fits(pack, p, 256, 512); };
+    CHECK(!fits(), "missing shared expert");
+    auto& entries = pack.fitq_idx.entries;
+    entries[p + "w1"].n = 256;
+    entries[p + "w1"].k = 512;
+    entries[p + "w3"] = entries.at(p + "w1");
+    CHECK(!fits(), "missing down projection");
+    entries[p + "w2"].n = 512;
+    entries[p + "w2"].k = 256;
+    CHECK(fits(), "plain8 shared expert without exact weights");
+    pack.exact[p + "w1.weight"].shape = {256, 512};
+    for (auto& kv : entries) {
+        for (auto* d : {&kv.second.n, &kv.second.k}) {
+            --*d;
+            CHECK(!fits(), "bad FITQ shape for %s", kv.first.c_str());
+            ++*d;
+        }
+    }
+    entries.erase(p + "w1");
+    CHECK(fits(), "exact gate with FITQ up and down");
+    entries.clear();
+    CHECK(fits(), "legacy dense width check");
+    pack.exact[p + "w1.weight"].shape = {512, 256};
+    CHECK(!fits(), "wrong dense width");
+    pack.exact[p + "w1.weight"].shape = {256};
+    CHECK(!fits(), "dense gate must be a matrix");
+}
+
 static void bench_cpu_expert(std::mt19937& rng) {
     std::printf("[Bench] DeepSeek-V4.1-Flash routed expert CPU benchmark (%s, D=5120, FF=2304, t3)...\n",
                 fq::cpu_tier_name());
@@ -606,10 +666,12 @@ int main() {
     std::printf("ds4_fitq_test: SIMD tier = %s (level %d)\n", fq::cpu_tier_name(), fq::cpu_tier());
     std::mt19937 rng(42);
     test_decoders(rng);
+    test_strip_columns();
     test_strip_dot_bit_exact(rng);
     test_mat_accuracy_and_tp4(rng);
     test_mxfp4_compaction(rng);
     test_code_refusal();
+    test_shared_expert_split();
     if (g_fails == 0 && std::getenv("DS4_FITQ_TEST_NO_BENCH") == nullptr) bench_cpu_expert(rng);
 
     if (g_fails == 0) {

@@ -1609,7 +1609,7 @@ constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window p
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
-    bool par = false, async = false;
+    bool par = false, async = false, index_all = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
     int nk = 1;             // (a run of chunks) total chunks in the run
@@ -2530,7 +2530,7 @@ struct Model::Impl {
                                    // 32), 3 Q5_K (superblocks of 256), 4 FITQ int8row, 5 FITQ packedrow t4, 0 FP8/MXFP8
     std::vector<float> eg_fitq_unit;   // Engram layer li's FITQ packedrow unit scale (used when eg_q6k[li] == 5)
     std::vector<std::unique_ptr<fq::FitqMatDesc>> fitq_descs;   // owned FITQ device descriptors referenced by x3::Mat::raw
-                                   // 32), 0 FP8
+    std::mutex fitq_descs_mu;   // parallel loaders share the descriptor owners
     std::atomic<int64_t> eg_rows_n{0}, eg_hits_n{0}, eg_reads_n{0}, eg_wait_ns{0}, eg_io_ns{0};
     std::atomic<int64_t> eg_pf_rows_n{0}, eg_pf_hits_n{0}, eg_pf_reads_n{0}, eg_pf_wait_ns{0}, eg_pf_io_ns{0};
     uint16_t* h_emb = nullptr;        // the window's embedding rows
@@ -4556,8 +4556,8 @@ struct Model::Impl {
         m = x3::Mat{};
         m.fmt = fq::kFmtFITQ;
         m.raw = desc.get();
-        m.k   = k;
-        m.n   = n;
+        m.k   = k; m.n = n;
+        std::lock_guard<std::mutex> lock(fitq_descs_mu);
         fitq_descs.push_back(std::move(desc));
         return true;
     }
@@ -10885,10 +10885,10 @@ struct Model::Impl {
             //  which needs it as wide as theirs)
             const int sr0 = nm > 1 && ((tp_uneven && l0.lay.fmt == gg::kFmtMXFP4) || l0.lay.fmt == fq::kFmtFITQ) ? l.ff0 : -1;
             if (sr0 >= 0) {
-                const Tensor* sw = pk.get(P + "ffn.shared_experts.w1.weight");
-                if (sw == nullptr || sw->shape.size() != 2 || (int) sw->shape[0] != g.ff) {
-                    err = "layer " + std::to_string(l.il) + ": DS4_TP_GGUF_UNEVEN needs the shared expert as wide as "
-                          "the routed ones (" + std::to_string(g.ff) + ")";
+                const std::string shared = P + "ffn.shared_experts.";
+                if (!fq::shared_expert_fits(pk, shared, g.ff, g.dim)) {
+                    err = "layer " + std::to_string(l.il) + ": shared expert missing or incompatible with the routed "
+                          "expert split (ff=" + std::to_string(g.ff) + ", dim=" + std::to_string(g.dim) + ")";
                     return false;
                 }
             }
@@ -26455,7 +26455,7 @@ struct Model::Impl {
     }
 
     // ---- a window: T tokens at positions pos .. pos + T - 1 through every layer; the logits of its last `logits` rows
-    bool step(int token, bool want_logits, std::string& err) {
+    bool step(int token, bool want_logits, std::string& err, bool plain_decode) {
         main_at.store("a decode step", std::memory_order_relaxed);
         tok_ab_begin();
         bool ok;
@@ -26467,7 +26467,7 @@ struct Model::Impl {
                 head_defer_gather = true;
                 head_greedy_seq = ++hg_seq;
             }
-            ok = forward(&token, 1, want_logits ? 1 : 0, err);
+            ok = forward(&token, 1, want_logits ? 1 : 0, err, -1, plain_decode);
             head_defer_gather = false;
             graphs_step = false;
         }
@@ -30162,7 +30162,7 @@ struct Model::Impl {
                     if (x.dev != di) continue;
                     for (int e = 0; e < l.n_exp; ++e) {
                         if (l.slot[(size_t) e] < l.pv_n) continue;
-                        if (l.hh[(size_t) e][0] == nullptr) {
+                        if (l.lay.fmt != fq::kFmtFITQ && l.hh[(size_t) e][0] == nullptr) {
                             err = "early borrow restore: missing RAM copy";
                             return false;
                         }
@@ -33596,7 +33596,7 @@ struct Model::Impl {
         return true;
     }
 
-    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1, bool plain_decode = false) {
         head_defer_pending = false;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
@@ -33672,6 +33672,24 @@ struct Model::Impl {
             std::memcpy(h_emb + (size_t) t * D, emb_row(tspec.active ? p0 + tspec.depth[t] : p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
+        // Decide once per window, before the device workers see the plan.
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        (void) plain_decode;
+        static const bool warned = [] {
+            if (index_all_requested(std::getenv("MAYA_DS4_INDEX_ALL")))
+                std::fprintf(stderr, "ds4: MAYA_DS4_INDEX_ALL requires CUDA; using the regular indexer\n");
+            return true;
+        }();
+        (void) warned;
+#else
+        static const bool index_all = index_all_requested(std::getenv("MAYA_DS4_INDEX_ALL")) &&
+                                      !std::getenv("MAYA_DS4_INDEX_CHECK") && !std::getenv("MAYA_DS4_TOPK_CHECK") &&
+                                      !ds4_env("DS4_TREE_PROBE");
+        wplan.index_all = index_all && plain_decode && T == 1 && graphs_step && !graphs_on && !graphs_env() &&
+                          !spec_win && !tspec.active && !tree_spec_on() && !o.lookup && seq_count() == 1 &&
+                          !part_link() && !wplan.vl && !index_check && !topk_check && !lp_check && !prof_on &&
+                          !layout_probe;
+#endif
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
         prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
         prof_window = prof_on || (layout_probe && st.prof_rows < kWin);
@@ -35160,7 +35178,15 @@ struct Model::Impl {
                                               (size_t) ng * ik_rb(), l.dev, s, err))
                         return false;
                 }
-                if (clen_max > 0 && !skip_indexer) {   // (skip: the multi window's runs one chain, attn_indexer_multi)
+                int all_blocks = 0;
+                if (wp.index_all && T == 1 && wp.nrow == 0 && r0 == 0 && !l.mtp && !skip_indexer && !s_ && !qev &&
+                    !lim.tree_on && !lim.gen && g.ix_hd == 128 && g.ix_heads > 0 && g.ix_heads <= 32)
+                    all_blocks = index_all_blocks(lim.n[0], lim.k[0], wp.topk[l.il][0], g.cand_blk, g.cand_topk);
+                if (all_blocks && (!l.uses_cand || wp.cand[l.il][0] == all_blocks)) {
+                    // No candidate remapping. Preserve both lists and the key and KV writes around this block.
+                    if (l.cand_src) iota_rows(cand_r, T, all_blocks, (int) cand_stride(), s);
+                    iota_rows(topk_r, T, lim.n[0], (int) topk_stride(), s);
+                } else if (clen_max > 0 && !skip_indexer) {   // (skip: the multi window's runs one chain, attn_indexer_multi)
                     // (MAYA_DS4_ATTN_OL: i_wq_b reads q's norm, which the q side still writes on st)
                     if (qev != nullptr) CK(cudaStreamWaitEvent(s, qev, 0));
                     if (!mv_s(s, {job(l.i_wq_b, qr, d.iq, T, g.q_lora, (size_t) g.ix_heads * g.ix_hd)}, err))
@@ -37702,10 +37728,10 @@ template <class F> static bool pool_guard(Model::Impl& p, int64_t keep, bool log
     err.clear();
     return f();
 }
-bool Model::step(int token, bool logits, std::string& err) {
+bool Model::step(int token, bool logits, std::string& err, bool plain_decode) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err, [&] { return p.step(token, logits, err); });
+    return pool_guard(p, p0, false, err, [&] { return p.step(token, logits, err, plain_decode); });
 }
 bool Model::part_serve(int port, std::string& err) { return p_->part_serve(port, err); }
 bool Model::rhelper_serve(std::string& err) { return p_->rhelper_serve(err); }
